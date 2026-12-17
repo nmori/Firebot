@@ -92,21 +92,24 @@ class TwitchRolesManager extends TypedEmitter<Events> {
             return;
         }
 
-        this._subscribers = [];
-        (await TwitchApi.subscriptions.getSubscriptions())
-            .forEach((m) => {
-                const i = this._subscribers.findIndex(s => s.id === m.userId);
-                if (i > -1) {
-                    this._subscribers[i].subTier = this.getRoleForSubTier(m.tier);
-                } else {
-                    this._subscribers.push({
-                        id: m.userId,
-                        username: m.userName,
-                        displayName: m.userDisplayName,
-                        subTier: this.getRoleForSubTier(m.tier)
-                    });
-                }
-            });
+        // 取得が終わるまで既存のキャッシュは消さない（取得中にサブスクのロール判定が外れるのを防ぐ）。
+        // 重複エントリは Map で後勝ちにまとめ、件数が多くても線形時間で済ませる。
+        const subscriptions = await TwitchApi.subscriptions.getSubscriptions();
+        const subscribersById = new Map<string, Subscriber>();
+        for (const m of subscriptions) {
+            const existing = subscribersById.get(m.userId);
+            if (existing != null) {
+                existing.subTier = this.getRoleForSubTier(m.tier);
+            } else {
+                subscribersById.set(m.userId, {
+                    id: m.userId,
+                    username: m.userName,
+                    displayName: m.userDisplayName,
+                    subTier: this.getRoleForSubTier(m.tier)
+                });
+            }
+        }
+        this._subscribers = [...subscribersById.values()];
 
         this._subscribersLastLoadedAt = Date.now();
     }
