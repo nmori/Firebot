@@ -42,6 +42,33 @@ class UpdateManager {
     };
 
     constructor() {
+        // autoUpdater のリスナーはダウンロードのたびに重ねて登録しないよう、ここで一度だけ登録する（自動更新は Windows のみ）
+        if (process.platform === "win32") {
+            autoUpdater.on("update-downloaded", () => {
+                this._logger.info(`Firebot ${this._updateData.version} downloaded`);
+
+                this._updateDownloaded = true;
+
+                //let the front end know and wait a few secs.
+                frontendCommunicator.send("updates:update-downloaded");
+
+                // Prepare for update install on next run
+                SettingsManager.saveSetting("JustUpdated", true);
+            });
+
+            // 更新ファイル（nupkg）の取得失敗などを握りつぶさず、ログと画面に出す
+            autoUpdater.on("error", (error) => {
+                this._logger.error("Failed to download Firebot update", error);
+                frontendCommunicator.send("updates:update-error", error?.message ?? String(error));
+            });
+
+            // GitHub のリリース一覧では新版ありと判定したのに、更新フィード側では更新なしと返された場合
+            autoUpdater.on("update-not-available", () => {
+                this._logger.warn(`Update feed reported no update for ${app.getVersion()} (expected ${this._updateData.version})`);
+                frontendCommunicator.send("updates:update-error", "更新ファイルが見つかりませんでした。");
+            });
+        }
+
         frontendCommunicator.onAsync("updates:ui-service-ready",
             async () => await this.checkForUpdate()
         );
@@ -209,19 +236,6 @@ class UpdateManager {
 
             autoUpdater.setFeedURL({ url: UPDATE_FEED_URL });
             autoUpdater.checkForUpdates();
-
-            // When an update has been downloaded
-            autoUpdater.on("update-downloaded", () => {
-                this._logger.info(`Firebot ${this._updateData.version} downloaded`);
-
-                this._updateDownloaded = true;
-
-                //let the front end know and wait a few secs.
-                frontendCommunicator.send("updates:update-downloaded");
-
-                // Prepare for update install on next run
-                SettingsManager.saveSetting("JustUpdated", true);
-            });
         } else {
             this._logger.info("No update to download");
         }

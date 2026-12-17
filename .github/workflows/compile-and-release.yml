@@ -178,9 +178,13 @@ jobs:
           name: Release v${{ needs.checkversion.outputs.version }}
           body: ${{ format(needs.checkversion.outputs.template, needs.checkversion.outputs.version, needs.checkversion.outputs.commits) }}
           generate_release_notes: false
+          # 1つでも見つからないファイルがあればリリース作成を失敗させる（黙って欠落させない）
+          fail_on_unmatched_files: true
+          # Squirrel は nupkg のファイル名からビルドメタデータ（"+N"）を落とす（5.67.0+0 → firebot-5.67.0-full.nupkg）。
+          # package.json の version をそのまま使うと一致せず nupkg が添付されず、Windows のアプリ内更新が 404 で失敗するため glob で拾う。
           files: |
             ./bundles/Windows/firebot-v${{ needs.checkversion.outputs.version }}-setup.exe
-            ./bundles/Windows/firebot-${{ needs.checkversion.outputs.version }}-full.nupkg
+            ./bundles/Windows/firebot-*-full.nupkg
             ./bundles/Windows/RELEASES
             ./bundles/Linux/firebot-v${{ needs.checkversion.outputs.version }}-linux-x64.tar.gz
             ./bundles/Linux/firebot-v${{ needs.checkversion.outputs.version }}-linux-x64.deb
