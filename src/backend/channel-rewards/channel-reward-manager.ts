@@ -17,9 +17,12 @@ import { TwitchApi } from "../streaming-platforms/twitch/api";
 import effectRunner from "../common/effect-runner";
 import frontendCommunicator from "../common/frontend-communicator";
 import { LoggerCache } from "../logger-cache";
+import { reconcileWithTwitch, TwitchSyncArchive } from "../common/twitch-sync-archive";
+import type { ReconcileResult } from "../common/twitch-sync-archive";
 
 class ChannelRewardManager {
     private logger = LoggerCache.getLogger("Channel Rewards");
+    private archive = new TwitchSyncArchive<SavedChannelReward>("channel-rewards-archive");
 
     channelRewards: Record<string, SavedChannelReward> = {};
     private _channelRewardRedemptions: Record<string, RewardRedemption[]> = {};
@@ -97,7 +100,7 @@ class ChannelRewardManager {
         try {
             // Load existing reward data
             const channelRewardsData = (this.getChannelRewardsDb().getData("/") || {}) as Record<string, SavedChannelReward>;
-            const rewards = Object.values(channelRewardsData);
+            const savedRewards = Object.values(channelRewardsData);
 
             // Get all manageable rewards from Twitch
             const twitchManageableRewards: CustomReward[] = await TwitchApi.channelRewards.getManageableCustomChannelRewards();
@@ -111,17 +114,6 @@ class ChannelRewardManager {
                 return;
             }
 
-            // Determine new manageable rewards
-            const newManageableChannelRewards = twitchManageableRewards
-                .filter(nr => rewards.every(r => r.id !== nr.id))
-                .map((nr) => {
-                    return {
-                        id: nr.id,
-                        manageable: true,
-                        twitchData: nr
-                    };
-                });
-
             // Get all unmanageable rewards from Twitch
             const twitchUnmanageableRewards = await TwitchApi.channelRewards.getUnmanageableCustomChannelRewards();
             if (twitchUnmanageableRewards == null) {
@@ -134,6 +126,32 @@ class ChannelRewardManager {
                 return;
             }
 
+            // Twitch に無い特典は削除せず退避し、退避済みの特典が Twitch に戻っていれば復元する
+            const twitchIds = new Set([...twitchManageableRewards, ...twitchUnmanageableRewards].map(r => r.id));
+            const reconciled = reconcileWithTwitch({
+                saved: savedRewards,
+                twitchIds,
+                currentBroadcasterId: AccountAccess.getAccounts().streamer?.userId,
+                archive: this.archive.load()
+            });
+            this.logReconcileResult(reconciled);
+
+            // 本体を書き換える前に退避を書き込む（途中で落ちても効果リストが失われないように）
+            this.archive.save(reconciled.archive);
+
+            const rewards = reconciled.candidates;
+
+            // Determine new manageable rewards
+            const newManageableChannelRewards = twitchManageableRewards
+                .filter(nr => rewards.every(r => r.id !== nr.id))
+                .map((nr) => {
+                    return {
+                        id: nr.id,
+                        manageable: true,
+                        twitchData: nr
+                    };
+                });
+
             // Determine new unmanageable rewards
             const newTwitchUnmanageableRewards: SavedChannelReward[] = twitchUnmanageableRewards
                 .filter(ur => rewards.every(r => r.id !== ur.id))
@@ -145,7 +163,7 @@ class ChannelRewardManager {
                     };
                 });
 
-            // Sync current reward Twitch data/manageability status, remove deleted rewards, then add new rewards
+            // Sync current reward Twitch data/manageability status, drop rewards missing on Twitch (already archived above), then add new rewards
             const syncedRewards: Record<string, SavedChannelReward> = rewards.map((r) => {
                 const rewardTwitchData = twitchManageableRewards.find(tc => tc.id === r.id);
 
@@ -178,6 +196,22 @@ class ChannelRewardManager {
             this._eligible = true;
         } catch (err) {
             this.logger.warn(`There was an error reading channel rewards file.`, err);
+        }
+    }
+
+    private logReconcileResult(result: ReconcileResult<SavedChannelReward>) {
+        if (result.restoredIds.length) {
+            this.logger.info(`Restored ${result.restoredIds.length} archived channel reward(s) that reappeared on Twitch: ${result.restoredIds.join(", ")}`);
+        }
+
+        const fromOtherBroadcaster = result.archived.filter(a => a.reason === "different-broadcaster");
+        if (fromOtherBroadcaster.length) {
+            this.logger.warn(`${fromOtherBroadcaster.length} saved channel reward(s) belong to a different broadcaster than the logged-in streamer. Archived them instead of deleting; they will be restored when that account logs in again.`);
+        }
+
+        const notFound = result.archived.filter(a => a.reason === "not-found");
+        if (notFound.length) {
+            this.logger.info(`Archived ${notFound.length} channel reward(s) no longer found on Twitch: ${notFound.map(a => a.id).join(", ")}`);
         }
     }
 

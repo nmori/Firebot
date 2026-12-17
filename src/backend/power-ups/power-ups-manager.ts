@@ -15,9 +15,12 @@ import { TwitchApi } from "../streaming-platforms/twitch/api";
 import effectRunner from "../common/effect-runner";
 import frontendCommunicator from "../common/frontend-communicator";
 import { LoggerCache } from "../logger-cache";
+import { reconcileWithTwitch, TwitchSyncArchive } from "../common/twitch-sync-archive";
+import type { ReconcileResult } from "../common/twitch-sync-archive";
 
 class PowerUpsManager {
     private logger = LoggerCache.getLogger("Power-Ups");
+    private archive = new TwitchSyncArchive<SavedPowerUp>("power-ups-archive");
     powerUps: Record<string, SavedPowerUp> = {};
 
     constructor() {
@@ -79,7 +82,7 @@ class PowerUpsManager {
         try {
             // Load existing power-up data
             const powerUpsData = (this.getPowerUpsDb().getData("/") || {}) as Record<string, SavedPowerUp>;
-            const savedPowerUps = Object.values(powerUpsData);
+            const storedPowerUps = Object.values(powerUpsData);
 
             // Get all power-ups from Twitch
             const twitchPowerUps: CustomPowerUp[] = await TwitchApi.powerUps.getCustomPowerUps();
@@ -88,6 +91,20 @@ class PowerUpsManager {
                 this.powerUps = powerUpsData;
                 return;
             }
+
+            // Twitch に無いパワーアップは削除せず退避し、退避済みのものが Twitch に戻っていれば復元する
+            const reconciled = reconcileWithTwitch({
+                saved: storedPowerUps,
+                twitchIds: new Set(twitchPowerUps.map(p => p.id)),
+                currentBroadcasterId: AccountAccess.getAccounts().streamer?.userId,
+                archive: this.archive.load()
+            });
+            this.logReconcileResult(reconciled);
+
+            // 本体を書き換える前に退避を書き込む（途中で落ちても効果リストが失われないように）
+            this.archive.save(reconciled.archive);
+
+            const savedPowerUps = reconciled.candidates;
 
             // Determine new power-ups (not previously saved)
             const newPowerUps: SavedPowerUp[] = twitchPowerUps
@@ -99,7 +116,7 @@ class PowerUpsManager {
                     };
                 });
 
-            // Sync existing power-up Twitch data, drop those that no longer exist on Twitch, then add new ones
+            // Sync existing power-up Twitch data, drop those missing on Twitch (already archived above), then add new ones
             const syncedPowerUps: Record<string, SavedPowerUp> = savedPowerUps
                 .map((p) => {
                     p.twitchData = twitchPowerUps.find(tp => tp.id === p.id);
@@ -121,6 +138,22 @@ class PowerUpsManager {
             this.triggerUiRefresh();
         } catch (err) {
             this.logger.warn(`There was an error reading power-ups file.`, err);
+        }
+    }
+
+    private logReconcileResult(result: ReconcileResult<SavedPowerUp>) {
+        if (result.restoredIds.length) {
+            this.logger.info(`Restored ${result.restoredIds.length} archived power-up(s) that reappeared on Twitch: ${result.restoredIds.join(", ")}`);
+        }
+
+        const fromOtherBroadcaster = result.archived.filter(a => a.reason === "different-broadcaster");
+        if (fromOtherBroadcaster.length) {
+            this.logger.warn(`${fromOtherBroadcaster.length} saved power-up(s) belong to a different broadcaster than the logged-in streamer. Archived them instead of deleting; they will be restored when that account logs in again.`);
+        }
+
+        const notFound = result.archived.filter(a => a.reason === "not-found");
+        if (notFound.length) {
+            this.logger.info(`Archived ${notFound.length} power-up(s) no longer found on Twitch: ${notFound.map(a => a.id).join(", ")}`);
         }
     }
 
