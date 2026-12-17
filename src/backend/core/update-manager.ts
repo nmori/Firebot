@@ -1,4 +1,6 @@
 import { app, autoUpdater, shell } from "electron";
+import { existsSync } from "fs";
+import path from "path";
 import { Octokit, type RestEndpointMethodTypes } from "@octokit/rest";
 
 import { FirebotAutoUpdateLevel } from "../../types";
@@ -13,6 +15,15 @@ import { LoggerCache } from "../logger-cache";
 const UPDATE_FEED_URL = `https://update.electronjs.org/nmori/Firebot/win32/${app.getVersion()}`;
 const FIREBOT_RELEASES_REPO_OWNER = "nmori";
 const FIREBOT_RELEASES_REPO_NAME = "Firebot";
+
+/**
+ * インストーラー（Squirrel）経由でインストールされた Firebot かどうか。
+ * dist/pack の実行ファイルを直接起動した場合などは Update.exe が無く、autoUpdater は "Can not find Squirrel" で失敗する。
+ * 判定方法は Electron の autoUpdater（squirrel-update-win）と同じ。
+ */
+function isSquirrelInstall(): boolean {
+    return existsSync(path.resolve(path.dirname(process.execPath), "..", "Update.exe"));
+}
 
 type UpdateData = {
     updateIsAvailable: boolean;
@@ -101,6 +112,12 @@ class UpdateManager {
 
         // Skip auto update if this is dev build or is not running on Windows
         if (!app.isPackaged || process.platform !== "win32") {
+            return false;
+        }
+
+        // インストーラー経由でないと自動更新できないため、起動時の自動ダウンロードは行わない
+        if (!isSquirrelInstall()) {
+            this._logger.info("Skipping auto update: Firebot was not installed via the installer (Update.exe not found)");
             return false;
         }
 
@@ -222,6 +239,12 @@ class UpdateManager {
     private async downloadUpdate(): Promise<void> {
         if (process.platform !== "win32") {
             this._logger.warn("Cannot automatically download Firebot updates on this platform");
+        } else if (!isSquirrelInstall()) {
+            // アプリ内では更新できないので、リリースページを開いて手動で更新してもらう
+            this._logger.warn("Cannot automatically download Firebot updates: Firebot was not installed via the installer (Update.exe not found). Opening the release page instead");
+            if (this._updateData.url) {
+                await shell.openExternal(this._updateData.url);
+            }
         } else if (this._updateDownloaded === true) {
             this._logger.info("Update already downloaded");
         } else if (this._updateData.updateIsAvailable === true) {
