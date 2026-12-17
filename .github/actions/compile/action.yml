@@ -1,0 +1,107 @@
+name: Compile Firebot
+description: >-
+  チェックアウト済みのリポジトリから、実行中のランナーの OS 向けにインストーラーをビルドして
+  成果物（artifact 名 = runner.os）としてアップロードする。
+  compile（Windows/Linux）・compile-macos・compile-macos-fallback の各ジョブで共用する。
+
+inputs:
+  passkey:
+    description: secrets.gpg の復号キー（secrets.PASSKEY_FOR_FIREBOT_SECRETS）
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install Python deps
+      shell: bash
+      run: python -m pip install --upgrade packaging pip setuptools
+
+    - name: Setup Nodejs
+      uses: actions/setup-node@v4
+      with:
+        # Node was bumped 20.14.0 -> 22 -> 24 on 2026-05-23, which is when packaging started
+        # exiting 0 mid-extract (@electron/packager's extract-zip stops at the first
+        # electron-runtime zip entry, leaving an empty pack dir with no Firebot.app). macOS was
+        # initially thought immune and kept on 24, but it hit the same empty-pack-dir bug
+        # (electron-packager prints "Packaging app..." then produces no .app, so the .dmg ends up
+        # with no app inside). Pin ALL runners back to the pre-bump LTS.
+        # 2026-10: moved to 24.22.1 (Node 2026-10-21 security release; 20.x is EOL). The
+        # extract-zip used by @electron/packager 18 was the culprit; packager 20.0.1+ swapped it
+        # for @electron-internal/extract-zip, and packager 19+ requires Node >= 22.12 anyway.
+        # If the empty-pack-dir symptom comes back, check the packager version before the Node pin.
+        node-version: 24.22.1
+
+    - name: Install correct npm version
+      shell: bash
+      run: npm install -g npm@10.8.1
+
+    - name: Linux Build Prep
+      if: runner.os == 'linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install libx11-dev libxtst-dev libpng-dev
+
+    - name: MacOS Build Prep
+      if: runner.os == 'macOS'
+      # appdmg will fail to install without python setuptools since gh runners now use python 3.12. See: https://github.com/electron/forge/issues/3371
+      shell: bash
+      run: brew install python-setuptools
+
+    - name: Install Global Dependencies
+      shell: bash
+      run: npm install --global grunt-cli node-gyp
+
+    - name: Install Project Dependencies
+      shell: bash
+      run: npm install --include=optional
+
+    - name: Decrypt Secrets.gpg
+      shell: bash
+      env:
+        PASSKEY_FOR_FIREBOT_SECRETS: ${{ inputs.passkey }}
+      run: grunt secrets:decrypt
+
+    - name: Build for Platform
+      shell: bash
+      run: grunt build
+
+    - name: Verify macOS arm64 DMG symlinks
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        # Informational post-build check of the already-built arm64 .dmg. It must NOT fail the
+        # release: the .dmg is the real artifact, and `hdiutil attach/detach` + readlink under the
+        # default `-e -o pipefail` shell are flaky on the runner (a "resource busy" detach or a
+        # transient mount would abort an otherwise-good build). `set +e` + `exit 0` keep it advisory
+        # while still logging the symlink state (a ⚠ is printed if they look wrong).
+        set +e
+        DMG=$(ls ./dist/install/darwin/firebot-v*-macos-arm64.dmg 2>/dev/null || echo "")
+        if [ -z "$DMG" ]; then
+          echo "arm64 DMG not found - skipping verification"
+          exit 0
+        fi
+
+        MOUNT=$(hdiutil attach -nobrowse -readonly "$DMG" | tail -1 | awk '{for(i=3;i<=NF;++i) printf "%s%s", $i, (i<NF?" ":""); print ""}')
+        FW="$MOUNT/Firebot.app/Contents/Frameworks/Electron Framework.framework"
+
+        CUR=$(readlink "$FW/Versions/Current")
+        EF=$(readlink "$FW/Electron Framework")
+        echo "arm64 - Versions/Current -> $CUR"
+        echo "arm64 - Electron Framework -> $EF"
+
+        hdiutil detach "$MOUNT" || hdiutil detach "$MOUNT" -force || true
+
+        if [ "$CUR" = "A" ] && [ "$EF" = "Versions/Current/Electron Framework" ]; then
+          echo "✓ arm64 DMG symlinks verified successfully"
+        else
+          echo "⚠ arm64 DMG symlinks unexpected (Versions/Current='$CUR', Electron Framework='$EF') - reporting only, not failing the build"
+        fi
+        exit 0
+
+    - name: Upload Artifacts
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ runner.os }}
+        path: ./dist/install/${{ runner.os == 'macOS' && 'darwin' || runner.os }}/
+        if-no-files-found: error

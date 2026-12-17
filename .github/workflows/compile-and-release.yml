@@ -62,109 +62,116 @@ jobs:
     needs: [checkversion]
     if: needs.checkversion.outputs.dobuild == 1
     strategy:
+      # 片方の OS が落ちても、もう片方のビルドは最後まで走らせる
+      fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        os: [windows-latest, ubuntu-latest]
 
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
 
-      - name: Install Python deps
-        run: python -m pip install --upgrade packaging pip setuptools
-
-      - name: Setup Nodejs
-        uses: actions/setup-node@v4
+      - name: Build
+        uses: ./.github/actions/compile
         with:
-          # Node was bumped 20.14.0 -> 22 -> 24 on 2026-05-23, which is when packaging started
-          # exiting 0 mid-extract (@electron/packager's extract-zip stops at the first
-          # electron-runtime zip entry, leaving an empty pack dir with no Firebot.app). macOS was
-          # initially thought immune and kept on 24, but it hit the same empty-pack-dir bug
-          # (electron-packager prints "Packaging app..." then produces no .app, so the .dmg ends up
-          # with no app inside). Pin ALL runners back to the pre-bump LTS.
-          # 2026-10: moved to 24.22.1 (Node 2026-10-21 security release; 20.x is EOL). The
-          # extract-zip used by @electron/packager 18 was the culprit; packager 20.0.1+ swapped it
-          # for @electron-internal/extract-zip, and packager 19+ requires Node >= 22.12 anyway.
-          # If the empty-pack-dir symptom comes back, check the packager version before the Node pin.
-          node-version: 24.22.1
+          passkey: ${{ secrets.PASSKEY_FOR_FIREBOT_SECRETS }}
 
-      - name: Install correct npm version
-        run: npm install -g npm@10.8.1
+  # 上流（crowbartools）は macOS ビルドをやめたが、JP 版はできる範囲で配布を続ける。
+  # macOS は Windows/Linux と別ジョブにして、macOS が失敗してもリリース下書きは作れるようにしている。
+  # 1 台のランナーで x64 と arm64 の両方の .dmg を作る（grunt/pack.js の packdarwin）ので、
+  # ランナー自体は Apple Silicon でも Intel でもよい。
+  compile-macos:
+    name: "Compile (macOS)"
+    needs: [checkversion]
+    if: needs.checkversion.outputs.dobuild == 1
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
 
-      - name: Linux Build Prep
-        if: runner.os == 'linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install libx11-dev libxtst-dev libpng-dev
-
-      - name: MacOS Build Prep
-        if: runner.os == 'macOS'
-        # appdmg will fail to install without python setuptools since gh runners now use python 3.12. See: https://github.com/electron/forge/issues/3371
-        run: brew install python-setuptools
-
-      - name: Install Global Dependencies
-        run: npm install --global grunt-cli node-gyp
-
-      - name: Install Project Dependencies
-        run: npm install --include=optional
-
-      - name: Decrypt Secrets.gpg
-        env:
-          PASSKEY_FOR_FIREBOT_SECRETS: ${{ secrets.PASSKEY_FOR_FIREBOT_SECRETS }}
-        run: grunt secrets:decrypt
-
-      - name: Build for Platform
-        run: grunt build
-
-      - name: Verify macOS arm64 DMG symlinks
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          # Informational post-build check of the already-built arm64 .dmg. It must NOT fail the
-          # release: the .dmg is the real artifact, and `hdiutil attach/detach` + readlink under the
-          # default `-e -o pipefail` shell are flaky on the runner (a "resource busy" detach or a
-          # transient mount would abort an otherwise-good build). `set +e` + `exit 0` keep it advisory
-          # while still logging the symlink state (a ⚠ is printed if they look wrong).
-          set +e
-          DMG=$(ls ./dist/install/darwin/firebot-v*-macos-arm64.dmg 2>/dev/null || echo "")
-          if [ -z "$DMG" ]; then
-            echo "arm64 DMG not found - skipping verification"
-            exit 0
-          fi
-
-          MOUNT=$(hdiutil attach -nobrowse -readonly "$DMG" | tail -1 | awk '{for(i=3;i<=NF;++i) printf "%s%s", $i, (i<NF?" ":""); print ""}')
-          FW="$MOUNT/Firebot.app/Contents/Frameworks/Electron Framework.framework"
-
-          CUR=$(readlink "$FW/Versions/Current")
-          EF=$(readlink "$FW/Electron Framework")
-          echo "arm64 - Versions/Current -> $CUR"
-          echo "arm64 - Electron Framework -> $EF"
-
-          hdiutil detach "$MOUNT" || hdiutil detach "$MOUNT" -force || true
-
-          if [ "$CUR" = "A" ] && [ "$EF" = "Versions/Current/Electron Framework" ]; then
-            echo "✓ arm64 DMG symlinks verified successfully"
-          else
-            echo "⚠ arm64 DMG symlinks unexpected (Versions/Current='$CUR', Electron Framework='$EF') - reporting only, not failing the build"
-          fi
-          exit 0
-
-      - name: Upload Artifacts
-        uses: actions/upload-artifact@v4
+      - name: Build
+        uses: ./.github/actions/compile
         with:
-          name: ${{ runner.os }}
-          path: ./dist/install/${{ runner.os == 'macOS' && 'darwin' || runner.os }}/
+          passkey: ${{ secrets.PASSKEY_FOR_FIREBOT_SECRETS }}
+
+  # macos-latest（arm64）はランナー不足で "The job was not acquired by Runner of type hosted" のまま
+  # 15 分でキャンセルされることがある（2026-12 の #132・#133）。そのときは Intel ランナーで作り直す。
+  # macos-15-intel は GitHub の最後の Intel イメージ（2027-08 に提供終了予定）。終了したらこのジョブは外す。
+  compile-macos-fallback:
+    name: "Compile (macOS, Intel fallback)"
+    needs: [checkversion, compile-macos]
+    if: ${{ !cancelled() && needs.checkversion.outputs.dobuild == 1 && needs.compile-macos.result != 'success' }}
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Build
+        uses: ./.github/actions/compile
+        with:
+          passkey: ${{ secrets.PASSKEY_FOR_FIREBOT_SECRETS }}
 
   draft:
     name: Draft Github Release
-    needs: [checkversion, compile]
-    if: needs.checkversion.outputs.dobuild == 1
+    needs: [checkversion, compile, compile-macos, compile-macos-fallback]
+    # macOS（本命・予備とも）が失敗しても、Windows/Linux がそろっていれば下書きを作る。
+    # 予備ジョブが skipped のときも動くよう、状態関数で既定の success() 判定を置き換えている。
+    if: ${{ !cancelled() && needs.checkversion.outputs.dobuild == 1 && needs.compile.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - name: Download Compilation Artifacts
         uses: actions/download-artifact@v4
         with:
           path: ./bundles/
+
+      - name: Collect release files
+        id: files
+        shell: bash
+        env:
+          VERSION: ${{ needs.checkversion.outputs.version }}
+        run: |
+          shopt -s nullglob
+          # Windows/Linux は必須。1つでも欠けたら下書きを作らない（黙って欠落させない）。
+          # Squirrel は nupkg のファイル名からビルドメタデータ（"+N"）を落とす（5.67.0+0 → firebot-5.67.0-full.nupkg）。
+          # package.json の version をそのまま使うと一致せず nupkg が添付されず、Windows のアプリ内更新が 404 で失敗するため glob で拾う。
+          required=(
+            "./bundles/Windows/firebot-v${VERSION}-setup.exe"
+            ./bundles/Windows/firebot-*-full.nupkg
+            "./bundles/Windows/RELEASES"
+            "./bundles/Linux/firebot-v${VERSION}-linux-x64.tar.gz"
+            "./bundles/Linux/firebot-v${VERSION}-linux-x64.deb"
+            "./bundles/Linux/firebot-v${VERSION}-linux-x64.rpm"
+          )
+          missing=0
+          nupkg=(./bundles/Windows/firebot-*-full.nupkg)
+          [ "${#nupkg[@]}" -gt 0 ] || { echo "::error::Windows の nupkg が見つかりません"; missing=1; }
+          for f in "${required[@]}"; do
+            [ -f "$f" ] || { echo "::error::必須ファイルが見つかりません: $f"; missing=1; }
+          done
+          [ "$missing" = 0 ] || exit 1
+
+          # macOS は任意。x64/arm64 が両方そろったときだけ添付する。
+          mac=(
+            "./bundles/macOS/firebot-v${VERSION}-macos-x64.dmg"
+            "./bundles/macOS/firebot-v${VERSION}-macos-arm64.dmg"
+          )
+          files=("${required[@]}")
+          if [ -f "${mac[0]}" ] && [ -f "${mac[1]}" ]; then
+            files+=("${mac[@]}")
+            echo "macos=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::macOS の .dmg がそろっていないため、今回の下書きには macOS 版を含めません。"
+            echo "macos=0" >> "$GITHUB_OUTPUT"
+          fi
+
+          EOF=$(dd if=/dev/urandom bs=15 count=1 status=none | base64)
+          {
+            echo "list<<${EOF}"
+            printf '%s\n' "${files[@]}"
+            echo "${EOF}"
+          } >> "$GITHUB_OUTPUT"
+          printf 'Release files:\n'; printf '  %s\n' "${files[@]}"
 
       - name: Create Release
         uses: softprops/action-gh-release@v1
@@ -178,16 +185,6 @@ jobs:
           name: Release v${{ needs.checkversion.outputs.version }}
           body: ${{ format(needs.checkversion.outputs.template, needs.checkversion.outputs.version, needs.checkversion.outputs.commits) }}
           generate_release_notes: false
-          # 1つでも見つからないファイルがあればリリース作成を失敗させる（黙って欠落させない）
+          # 添付するファイルは Collect release files で確定済み。ここで見つからなければ失敗させる
           fail_on_unmatched_files: true
-          # Squirrel は nupkg のファイル名からビルドメタデータ（"+N"）を落とす（5.67.0+0 → firebot-5.67.0-full.nupkg）。
-          # package.json の version をそのまま使うと一致せず nupkg が添付されず、Windows のアプリ内更新が 404 で失敗するため glob で拾う。
-          files: |
-            ./bundles/Windows/firebot-v${{ needs.checkversion.outputs.version }}-setup.exe
-            ./bundles/Windows/firebot-*-full.nupkg
-            ./bundles/Windows/RELEASES
-            ./bundles/Linux/firebot-v${{ needs.checkversion.outputs.version }}-linux-x64.tar.gz
-            ./bundles/Linux/firebot-v${{ needs.checkversion.outputs.version }}-linux-x64.deb
-            ./bundles/Linux/firebot-v${{ needs.checkversion.outputs.version }}-linux-x64.rpm
-            ./bundles/macOS/firebot-v${{ needs.checkversion.outputs.version }}-macos-x64.dmg
-            ./bundles/macOS/firebot-v${{ needs.checkversion.outputs.version }}-macos-arm64.dmg
+          files: ${{ steps.files.outputs.list }}
