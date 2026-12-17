@@ -319,6 +319,16 @@
                             $scope.downloadComplete = true;
                         });
 
+                        // 更新ファイルの取得に失敗した場合は、タイムアウトを待たずにすぐ知らせる
+                        backendCommunicator.on("updates:update-error", (message) => {
+                            if ($scope.downloadComplete) {
+                                return;
+                            }
+                            $scope.downloadHasError = true;
+                            $scope.errorMessage =
+                                `更新のダウンロードに失敗しました。時間をおいて再度お試しいただくか、リリースページから手動でインストールしてください。${message ? `（${message}）` : ""}`;
+                        });
+
                         // Install update listener
                         backendCommunicator.on("updates:installing-update", () => {
                             // the autoupdater is installing the update
