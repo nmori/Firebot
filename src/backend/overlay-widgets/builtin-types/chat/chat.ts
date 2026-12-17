@@ -25,6 +25,7 @@ export type ChatWidgetSettings = {
     messageExitAnimation?: Animation;
     messageStyle: "compact" | "modern";
     chatOrder: "normal" | "reversed";
+    orientation: "vertical" | "horizontal" | undefined;
     actionDisplayFormat: "modern" | "classic";
     highlightStyle: "normal" | "highlighted";
     highlightColor?: string;
@@ -217,16 +218,30 @@ export const chat: OverlayWidgetType<ChatWidgetSettings, ChatWidgetState> = {
                 {
                     value: "normal",
                     label: "通常",
-                    description: "新しいメッセージがチャットフィードの下に表示されます",
+                    description: "新しいメッセージがチャットフィードの末尾に表示されます（縦向きでは下、横向きでは右）",
                     iconClass: "fa-sort-amount-down-alt"
                 },
                 {
                     value: "reversed",
                     label: "逆順",
-                    description: "新しいメッセージがチャットフィードの上に表示されます",
+                    description: "新しいメッセージがチャットフィードの先頭に表示されます（縦向きでは上、横向きでは左）",
                     iconClass: "fa-sort-amount-up"
                 }
             ]
+        },
+        {
+            name: "orientation",
+            title: "表示方向",
+            type: "radio-cards",
+            default: "vertical",
+            options: [{
+                value: "vertical", label: "縦", iconClass: "fa-arrows-alt-v"
+            }, {
+                value: "horizontal", label: "横", iconClass: "fa-arrows-alt-h"
+            }],
+            settings: {
+                gridColumns: 2
+            }
         },
         {
             name: "actionDisplayFormat",
@@ -333,6 +348,12 @@ export const chat: OverlayWidgetType<ChatWidgetSettings, ChatWidgetState> = {
             }],
             settings: {
                 gridColumns: 2
+            },
+            showIf: {
+                orientation: [
+                    "vertical",
+                    undefined
+                ]
             }
         },
         {
@@ -731,6 +752,9 @@ export const chat: OverlayWidgetType<ChatWidgetSettings, ChatWidgetState> = {
                     default:
                         switch (config.settings.verticalAlignment) {
                             case "bottom":
+                                if (config.settings.orientation === "horizontal") {
+                                    anchorToBottom = true;
+                                }
                                 height = "100%";
                                 maxHeight = "100%";
                                 justifyContent = "end";
@@ -744,15 +768,25 @@ export const chat: OverlayWidgetType<ChatWidgetSettings, ChatWidgetState> = {
                         break;
                 }
 
+                let flexDirection = config.settings.orientation === "horizontal" ? "row" : "column";
+                flexDirection = config.settings.chatOrder === "reversed" ? `${flexDirection}-reverse` : flexDirection;
+
+                const horizontalAlignment = config.settings.orientation === "horizontal" ? "left" : config.settings.horizontalAlignment;
+
                 const chatContainerStyles: Record<string, string> = {
                     "display": "flex",
-                    "flex-direction": config.settings.chatOrder === "reversed" ? "column-reverse" : "column",
-                    "align-items": config.settings.horizontalAlignment === "right" ? "end" : "start",
+                    "flex-direction": flexDirection,
+                    "align-items": horizontalAlignment === "right" ? "end" : "start",
                     "justify-content": justifyContent,
                     "height": height,
                     "width": "100%",
-                    "text-align": config.settings.horizontalAlignment
+                    "text-align": horizontalAlignment
                 };
+
+                if (config.settings.orientation === "horizontal") {
+                    chatContainerStyles["text-wrap"] = "nowrap";
+                    chatContainerStyles["align-items"] = "end";
+                }
 
                 if (!!maxHeight?.length) {
                     chatContainerStyles["max-height"] = maxHeight;
@@ -766,7 +800,7 @@ export const chat: OverlayWidgetType<ChatWidgetSettings, ChatWidgetState> = {
                 const messageRootContainerStyles: Record<string, string> = {
                     "display": "flex",
                     "gap": "10px",
-                    "flex-direction": config.settings.horizontalAlignment === "right"
+                    "flex-direction": horizontalAlignment === "right"
                         ? "row-reverse"
                         : "row"
                 };
@@ -847,6 +881,10 @@ export const chat: OverlayWidgetType<ChatWidgetSettings, ChatWidgetState> = {
                     "font-style": config.settings?.actionDisplayFormat === "classic" ? "normal" : "italic"
                 };
 
+                const chatMargin = config.settings.orientation === "horizontal" ?
+                    config.settings.chatOrder === "reversed" ? "right" : "left" :
+                    config.settings.chatOrder === "reversed" ? "bottom" : "top";
+
                 const styleMarkup = `
                     <style>
                         .chat-${config.id} {
@@ -858,7 +896,7 @@ export const chat: OverlayWidgetType<ChatWidgetSettings, ChatWidgetState> = {
                         }
 
                         .chat-${config.id} > div + div {
-                            ${config.settings.chatOrder === "reversed" ? "margin-bottom" : "margin-top"}: ${config.settings.spaceBetweenMessages ?? 5}px;
+                            margin-${chatMargin}: ${config.settings.spaceBetweenMessages ?? 5}px;
                         }
 
                         .chat-message-root-container-${config.id} {
